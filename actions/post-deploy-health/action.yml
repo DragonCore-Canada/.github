@@ -1,0 +1,243 @@
+name: Post-deploy health and smoke
+description: Probe a deployed App Service URL and fail the job on any unexpected status. Pure bash and curl.
+author: DragonCore Canada
+
+inputs:
+  url:
+    description: Base URL of the deployed app, for example the azure/webapps-deploy output webapp-url.
+    required: true
+  health-path:
+    description: Path to check first. Set to an empty string to skip this check and only use extra-paths.
+    required: false
+    default: /health
+  expected-status:
+    description: Expected HTTP status for health-path. Comma-separated list is allowed (for example 200,204).
+    required: false
+    default: "200"
+  retries:
+    description: Attempts per path, including the first try. App Service often needs a minute after deploy.
+    required: false
+    default: "12"
+  backoff:
+    description: Seconds to wait between retries (constant delay, same idea as the GrokBotDir curl --retry-delay 10).
+    required: false
+    default: "10"
+  timeout:
+    description: curl --max-time in seconds for each attempt.
+    required: false
+    default: "30"
+  extra-paths:
+    description: |
+      Optional newline-separated extra checks, each line `path` or `path status[,status]`.
+      A line with only a path expects 200. Use this for a 302 to Entra sign-in where that is normal, for example:
+        / 302
+        /robots.txt 200
+      Lines starting with # are ignored.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Post-deploy health and smoke
+      shell: bash
+      env:
+        TARGET_URL: ${{ inputs.url }}
+        HEALTH_PATH: ${{ inputs.health-path }}
+        EXPECTED_STATUS: ${{ inputs.expected-status }}
+        RETRIES: ${{ inputs.retries }}
+        BACKOFF: ${{ inputs.backoff }}
+        TIMEOUT: ${{ inputs.timeout }}
+        EXTRA_PATHS: ${{ inputs.extra-paths }}
+      run: |
+        set -euo pipefail
+
+        summary() {
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat >> "$GITHUB_STEP_SUMMARY"
+          else
+            cat
+          fi
+        }
+
+        fail=0
+        rows=""
+
+        is_int() {
+          case "${1:-}" in
+            ''|*[!0-9]*) return 1 ;;
+            *) return 0 ;;
+          esac
+        }
+
+        if ! is_int "$RETRIES" || [ "$RETRIES" -lt 1 ]; then
+          echo "retries must be a positive integer, got: $RETRIES" >&2
+          exit 1
+        fi
+        if ! is_int "$BACKOFF"; then
+          echo "backoff must be a non-negative integer, got: $BACKOFF" >&2
+          exit 1
+        fi
+        if ! is_int "$TIMEOUT" || [ "$TIMEOUT" -lt 1 ]; then
+          echo "timeout must be a positive integer, got: $TIMEOUT" >&2
+          exit 1
+        fi
+
+        base="${TARGET_URL:-}"
+        base="${base#"${base%%[![:space:]]*}"}"
+        base="${base%"${base##*[![:space:]]}"}"
+        base="${base%/}"
+
+        if [ -z "$base" ]; then
+          echo "url is required (azure/webapps-deploy output webapp-url, or an explicit https URL)." >&2
+          printf '%s\n' "## Post-deploy health and smoke" "Failed: url was empty." | summary
+          exit 1
+        fi
+        case "$base" in
+          http://*|https://*) ;;
+          *)
+            echo "url must start with http:// or https://, got: $base" >&2
+            printf '%s\n' "## Post-deploy health and smoke" "Failed: url must start with http:// or https://." | summary
+            exit 1
+            ;;
+        esac
+
+        normalize_path() {
+          p="$1"
+          p="${p#"${p%%[![:space:]]*}"}"
+          p="${p%"${p##*[![:space:]]}"}"
+          if [ -z "$p" ]; then
+            echo "/"
+            return
+          fi
+          case "$p" in
+            /*) echo "$p" ;;
+            *) echo "/$p" ;;
+          esac
+        }
+
+        status_ok() {
+          got="$1"
+          expected_csv="$2"
+          old_ifs="$IFS"
+          IFS=','
+          # shellcheck disable=SC2086
+          set -- $expected_csv
+          IFS="$old_ifs"
+          for exp in "$@"; do
+            exp="${exp#"${exp%%[![:space:]]*}"}"
+            exp="${exp%"${exp##*[![:space:]]}"}"
+            if [ "$got" = "$exp" ]; then
+              return 0
+            fi
+          done
+          return 1
+        }
+
+        # Probe one path. Does not follow redirects, so a 302 to Entra can be an expected success.
+        # Response bodies are discarded (they may contain PII). Only status, content-type and size are logged.
+        check_path() {
+          local path expected label attempt code ctype size err curl_ec sleep_for
+          path="$(normalize_path "$1")"
+          expected="$2"
+          label="$3"
+          local url="${base}${path}"
+          code=""
+          ctype=""
+          size=""
+          err=""
+
+          for attempt in $(seq 1 "$RETRIES"); do
+            set +e
+            # curl write-out: http_code, content_type, size_download
+            out="$(curl --silent --show-error --output /dev/null \
+              --write-out '%{http_code} %{content_type} %{size_download}' \
+              --max-time "$TIMEOUT" --connect-timeout "$TIMEOUT" \
+              --user-agent "DragonCore-post-deploy-health" \
+              "$url" 2>/tmp/post-deploy-health.err)"
+            curl_ec=$?
+            set -e
+            err="$(tr -d '\r' </tmp/post-deploy-health.err 2>/dev/null || true)"
+            code="$(printf '%s' "$out" | awk '{print $1}')"
+            ctype="$(printf '%s' "$out" | awk '{print $2}')"
+            size="$(printf '%s' "$out" | awk '{print $3}')"
+
+            if [ "$curl_ec" -eq 0 ] && status_ok "$code" "$expected"; then
+              echo "${label}: ${url} -> ${code} (attempt ${attempt}/${RETRIES}, content-type=${ctype:-n/a}, bytes=${size:-n/a})"
+              rows="${rows}| ${label} | \`${path}\` | ${expected} | ${code} | ${attempt}/${RETRIES} | pass |"
+              rows="${rows}"$'\n'
+              return 0
+            fi
+
+            if [ "$curl_ec" -ne 0 ]; then
+              echo "${label}: ${url} curl exit ${curl_ec} on attempt ${attempt}/${RETRIES}${err:+ (${err})}"
+            else
+              echo "${label}: ${url} -> ${code} (expected ${expected}) on attempt ${attempt}/${RETRIES}"
+            fi
+
+            if [ "$attempt" -lt "$RETRIES" ]; then
+              sleep_for="$BACKOFF"
+              echo "Sleeping ${sleep_for}s before retry..."
+              sleep "$sleep_for"
+            fi
+          done
+
+          echo "${label}: FAILED ${url} after ${RETRIES} attempts (last status=${code:-n/a}, curl=${curl_ec:-n/a})." >&2
+          rows="${rows}| ${label} | \`${path}\` | ${expected} | ${code:-n/a} | ${RETRIES}/${RETRIES} | fail |"
+          rows="${rows}"$'\n'
+          fail=1
+          return 1
+        }
+
+        echo "Target: ${base}"
+        echo "Retries: ${RETRIES}, backoff: ${BACKOFF}s, timeout: ${TIMEOUT}s"
+
+        # Health check first so a warming app is ready before extra pages.
+        if [ -n "${HEALTH_PATH}" ]; then
+          check_path "$HEALTH_PATH" "$EXPECTED_STATUS" "health" || true
+        else
+          echo "health-path is empty; skipping the health check."
+          rows="${rows}| health | (skipped) | — | — | — | skipped |"
+          rows="${rows}"$'\n'
+        fi
+
+        if [ -n "${EXTRA_PATHS}" ]; then
+          while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            case "$line" in
+              ''|'#'*) continue ;;
+            esac
+            # First token is the path; the rest (if any) is the expected-status list.
+            extra_path="${line%% *}"
+            rest="${line#"$extra_path"}"
+            rest="${rest#"${rest%%[![:space:]]*}"}"
+            if [ -z "$rest" ]; then
+              rest="200"
+            fi
+            check_path "$extra_path" "$rest" "smoke" || true
+          done <<EXTRA
+        ${EXTRA_PATHS}
+        EXTRA
+        fi
+
+        {
+          echo "## Post-deploy health and smoke"
+          echo
+          echo "Target: \`${base}\`"
+          echo
+          echo "| Check | Path | Expected | Last status | Attempts | Result |"
+          echo "| --- | --- | --- | ---: | ---: | --- |"
+          printf '%s' "$rows"
+          echo
+          if [ "$fail" -eq 0 ]; then
+            echo "All checks passed."
+          else
+            echo "One or more checks failed. The deploy job is marked failed."
+          fi
+        } | summary
+
+        if [ "$fail" -ne 0 ]; then
+          exit 1
+        fi

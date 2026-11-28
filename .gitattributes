@@ -1,0 +1,4 @@
+# Keep composite action scripts and docs as LF so bash on ubuntu-latest
+# and Git Bash on windows-latest parse the run: script correctly.
+.gitattributes text eol=lf
+actions/** text eol=lf
